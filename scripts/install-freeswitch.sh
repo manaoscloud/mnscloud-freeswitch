@@ -1047,6 +1047,93 @@ validate_media_codecs() {
   run "fs_cli -H 127.0.0.1 -P '${FS_CONTROL_PORT}' -p \"\$(cat '${FS_CONTROL_SECRET_FILE}')\" -x 'module_exists mod_callcenter' || true"
 }
 
+# Queues, IVR waits and parked calls without their own media play local_stream://moh. Without the
+# music package that stream does not exist ("Unknown source moh"): FreeSWITCH sends no RTP at all
+# and carriers hang up the waiting call after about 15 seconds of silence.
+HOLD_MUSIC_PACKAGE="freeswitch-music-default"
+HOLD_MUSIC_SOUNDS_ROOT="/usr/share/freeswitch/sounds/music"
+LOCAL_STREAM_CONFIG="/etc/freeswitch/autoload_configs/local_stream.conf.xml"
+LOCAL_STREAM_CONFIG_CHANGED=false
+
+ensure_hold_music() {
+  if dpkg-query -W -f='${Status}' "${HOLD_MUSIC_PACKAGE}" 2>/dev/null | grep -q 'install ok installed'; then
+    return 0
+  fi
+  if $DRY_RUN; then
+    log DRY "apt-get install -y --no-install-recommends ${HOLD_MUSIC_PACKAGE}"
+    return 0
+  fi
+  apt_install_optional "${HOLD_MUSIC_PACKAGE}" "default hold music (local_stream://moh)" ||
+    warn "Queues without their own media stay silent until ${HOLD_MUSIC_PACKAGE} is installed."
+}
+
+# Directory holding the 8000/16000/32000/48000 subdirectories of the installed hold music.
+hold_music_base_dir() {
+  local dir
+  [[ -d "${HOLD_MUSIC_SOUNDS_ROOT}" ]] || return 1
+  while IFS= read -r dir; do
+    if compgen -G "${dir}/*.wav" >/dev/null; then
+      dirname "$dir"
+      return 0
+    fi
+  done < <(find "${HOLD_MUSIC_SOUNDS_ROOT}" -maxdepth 3 -type d -name 8000 2>/dev/null | sort)
+  return 1
+}
+
+local_stream_directory_xml() {
+  local name="$1" path="$2" rate="$3"
+  printf '  <directory name="%s" path="%s">\n' "$name" "$path"
+  printf '    <param name="rate" value="%s"/>\n' "$rate"
+  printf '    <param name="shuffle" value="true"/>\n'
+  printf '    <param name="channels" value="1"/>\n'
+  printf '    <param name="interval" value="20"/>\n'
+  printf '    <param name="timer-name" value="soft"/>\n'
+  printf '  </directory>\n'
+}
+
+# Points the "moh" and "default" streams at the directories the music package really installed.
+write_local_stream_config() {
+  local base rate directories="" before after
+  if $DRY_RUN; then
+    log DRY "write ${LOCAL_STREAM_CONFIG}"
+    return 0
+  fi
+  if ! base="$(hold_music_base_dir)"; then
+    warn "No hold music found under ${HOLD_MUSIC_SOUNDS_ROOT}; keeping ${LOCAL_STREAM_CONFIG} unchanged."
+    return 0
+  fi
+  directories+="$(local_stream_directory_xml default "${base}/8000" 8000)"$'\n'
+  for rate in 8000 16000 32000 48000; do
+    compgen -G "${base}/${rate}/*.wav" >/dev/null || continue
+    directories+="$(local_stream_directory_xml "moh/${rate}" "${base}/${rate}" "${rate}")"$'\n'
+  done
+  before="$(sha256sum "${LOCAL_STREAM_CONFIG}" 2>/dev/null | cut -d' ' -f1)"
+  backup_once "${LOCAL_STREAM_CONFIG}"
+  write_file "${LOCAL_STREAM_CONFIG}" "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!-- Managed by mnscloud-freeswitch: hold music streams (local_stream://moh). -->
+<configuration name=\"local_stream.conf\" description=\"stream files from local dir\">
+${directories%$'\n'}
+</configuration>"
+  after="$(sha256sum "${LOCAL_STREAM_CONFIG}" 2>/dev/null | cut -d' ' -f1)"
+  [[ "$before" == "$after" ]] || LOCAL_STREAM_CONFIG_CHANGED=true
+}
+
+# A running FreeSWITCH loads local_stream directories only when the module loads.
+reload_local_stream_if_changed() {
+  $LOCAL_STREAM_CONFIG_CHANGED || return 0
+  if $DRY_RUN; then
+    log DRY "fs_cli -x 'reload mod_local_stream'"
+    return 0
+  fi
+  if fs_cli -H 127.0.0.1 -P "${FS_CONTROL_PORT}" -p "${FS_CONTROL_SECRET}" \
+    -x 'reload mod_local_stream' >/dev/null 2>&1; then
+    ok "Hold music streams reloaded (mod_local_stream)."
+  else
+    warn "Could not reload mod_local_stream; hold music starts after the next FreeSWITCH restart."
+  fi
+}
+
 wait_for_freeswitch_cli() {
   local attempt
   if $DRY_RUN; then
@@ -1401,6 +1488,7 @@ main() {
   [[ -r "${SIGNALWIRE_REPO_TOKEN_FILE}" ]] && register_log_secret "$(tr -d '[:space:]' < "${SIGNALWIRE_REPO_TOKEN_FILE}")"
 
   install_pkgs
+  ensure_hold_music
 
   ensure_module_loaded "mod_xml_curl"
   ensure_module_loaded "mod_lua"
@@ -1428,6 +1516,7 @@ main() {
 
   write_xml_curl
   write_json_cdr_config
+  write_local_stream_config
   local control_config_before freeswitch_was_active=false
   control_config_before="$(control_config_fingerprint)"
   systemctl is-active --quiet freeswitch 2>/dev/null && freeswitch_was_active=true
@@ -1449,6 +1538,7 @@ main() {
     run "systemctl restart freeswitch"
   fi
   wait_for_freeswitch_cli
+  reload_local_stream_if_changed
   bash "${SCRIPT_DIR}/sync-freeswitch-runtime.sh"
   install_engine_logs_timer freeswitch "${SCRIPT_DIR}"
   install_phone_agent_bridge
