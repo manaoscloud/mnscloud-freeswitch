@@ -852,9 +852,13 @@ write_json_cdr_config() {
 "
 }
 
+FS_EVENT_SOCKET_CONFIG="${FS_EVENT_SOCKET_CONFIG:-/etc/freeswitch/autoload_configs/event_socket.conf.xml}"
+
+# Only the Event Socket settings need a restart. acl.conf.xml is rewritten right after by the
+# runtime reconcile (sync-freeswitch-runtime.sh, trunk ACLs from the API) and applied live with
+# `reloadacl`; comparing it here restarted FreeSWITCH, dropping every call, on each update.
 control_config_fingerprint() {
-  cat /etc/freeswitch/autoload_configs/event_socket.conf.xml \
-    /etc/freeswitch/autoload_configs/acl.conf.xml 2>/dev/null | sha256sum | cut -d' ' -f1
+  cat "${FS_EVENT_SOCKET_CONFIG}" 2>/dev/null | sha256sum | cut -d' ' -f1
 }
 
 write_event_socket_config() {
@@ -1531,7 +1535,8 @@ main() {
   info "Enabling freeswitch service..."
   run "systemctl enable --now freeswitch"
   # enable --now does not restart a running FreeSWITCH: apply a changed Event Socket
-  # password/port/ACL (for example a rotated control secret) explicitly.
+  # password/port (for example a rotated control secret) explicitly. ACL changes are applied
+  # live by the runtime reconcile below (reloadacl).
   if $freeswitch_was_active && ! $DRY_RUN &&
     [[ "${control_config_before}" != "$(control_config_fingerprint)" ]]; then
     info "Event Socket configuration changed; restarting freeswitch to apply it."

@@ -45,6 +45,9 @@ def load_state():
 
 
 SAFE = re.compile(r'^[a-zA-Z0-9_./@:-]+$')
+# PhoneWeb agents (agent-<uuid>) and queue members without an agent record (extension-<uuid>),
+# which mod_callcenter otherwise reads from callcenter.conf only when the module loads.
+AGENT_PREFIXES = ('agent-', 'extension-')
 
 
 def api(body=None):
@@ -94,7 +97,7 @@ def desired(sock, rows, known):
         if row.get('agentUUID') in BLOCKED:
             row = {**row, 'state': 'PAUSED'}
         name, queue, contact = row['agentName'], row['queueName'], row['contact']
-        if not contact or not all(SAFE.fullmatch(v) for v in (name, queue)) or not name.startswith('agent-') or re.search(r'\s', contact):
+        if not contact or not all(SAFE.fullmatch(v) for v in (name, queue)) or not name.startswith(AGENT_PREFIXES) or re.search(r'\s', contact):
             continue
         key = queue + '|' + name
         if row['state'] == 'LOGGED_OUT':

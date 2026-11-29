@@ -68,7 +68,7 @@ monorepo at runtime.
 
 ## PhoneWeb contact-center agents
 
-The installer enables `mnscloud-freeswitch-phone-agent.service`. It consumes local ESL callcenter::info bridge-agent-start/bridge-agent-end events and reconciles only `agent-<UUID>` queue members from the authenticated control-plane `/pabx/runtime/agents` endpoint. Only AVAILABLE routes calls; PAUSED, ON_CALL and WRAP_UP do not. LOGGED_OUT removes memberships. The API owns session, tenant, queue and commercial authorization.
+The installer enables `mnscloud-freeswitch-phone-agent.service`. It consumes local ESL callcenter::info bridge-agent-start/bridge-agent-end events and reconciles only `agent-<UUID>` (PhoneWeb) and `extension-<UUID>` (queue members without an agent record, which mod_callcenter otherwise reads only at module load) queue members from the authenticated control-plane `/pabx/runtime/agents` endpoint. Only AVAILABLE routes calls; PAUSED, ON_CALL and WRAP_UP do not. LOGGED_OUT removes memberships. The API owns session, tenant, queue and commercial authorization.
 
 The bridge reads existing host-local node credentials without logging them, rejects HTTP redirects, and persists pending events with mode 0600 under its systemd StateDirectory. Duplicate events are idempotent in the control plane. A control-plane outage pauses managed members until recovery; retired memberships discard refused replay events. Legacy extension members remain outside the bridge.
 

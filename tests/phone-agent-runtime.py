@@ -78,3 +78,19 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         b.api = original_api
 print('Concurrent contact fencing and acknowledgement: OK')
+
+# Queue members without an agent record are reconciled live under their callcenter.conf name.
+member = {'agentUUID': None, 'agentName': 'extension-00000000000040008000000000000003', 'queueName': 'mnscloud-'+queue,
+          'interface': None, 'contact': '{presence_id=1000@pbx.example.invalid}${sofia_contact(*/1000@pbx.example.invalid)}',
+          'penalty': 0, 'state': 'AVAILABLE'}
+sock = Socket()
+known = b.desired(sock, [member], {})
+assert len(known) == 1
+assert b'agent set contact extension-00000000000040008000000000000003 {presence_id=1000@pbx.example.invalid}${sofia_contact(*/1000@pbx.example.invalid)}' in sock.data
+assert b'tier add mnscloud-'+queue.encode()+b' extension-' in sock.data and b' Available' in sock.data
+sock = Socket()
+assert not b.desired(sock, [], known)
+assert b'agent set status extension-00000000000040008000000000000003 Logged Out' in sock.data and b'tier del' in sock.data
+# Other names are never touched.
+assert not b.desired(Socket(), [{**member, 'agentName': 'other-1'}], {})
+print('Phone agent queue members: OK')
