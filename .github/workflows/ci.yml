@@ -24,6 +24,8 @@ jobs:
         run: bash tests/sync-runtime-gateways.sh
       - name: Hold music streams contract
         run: bash tests/hold-music.sh
+      - name: Restart only on Event Socket changes
+        run: bash tests/control-restart.sh
       - name: Engine log settings contract
         run: python3 tests/engine-logs.py && python3 tests/freeswitch-logs.py
       - name: Phone agent event bridge
