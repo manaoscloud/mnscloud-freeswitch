@@ -3,9 +3,9 @@
   "repository": "manaoscloud/mnscloud-freeswitch",
   "channels": {
     "stable": {
-      "version": "0.1.30",
-      "ref": "v0.1.30",
-      "releasedAt": "2026-10-26T04:45:21Z",
+      "version": "0.1.34",
+      "ref": "v0.1.34",
+      "releasedAt": "2026-11-30T22:47:57Z",
       "minimumVersion": "0.1.0"
     }
   }
