@@ -23,6 +23,7 @@ SOCKET_LOCK = threading.RLock()
 BLOCKED = set()
 SHUTDOWN = threading.Event()
 LAST_SYNC_AT = 0.0
+SYNC_GRACE_SECONDS = 60
 STATE = Path('/var/lib/mnscloud-freeswitch-phone-agent/state.json')
 
 
@@ -84,11 +85,18 @@ def event_payload(event):
     return None
 
 
+class ESLConnectionError(ConnectionError):
+    pass
+
+
 def command(sock, text):
     if '\n' in text or '\r' in text:
         raise ValueError('Invalid ESL command')
     with SOCKET_LOCK:
-        sock.sendall((text + '\n\n').encode())
+        try:
+            sock.sendall((text + '\n\n').encode())
+        except OSError as error:
+            raise ESLConnectionError('ESL command unavailable') from error
 
 
 def desired(sock, rows, known):
@@ -166,7 +174,10 @@ class Bridge:
         BLOCKED.clear()
         BLOCKED.update(event['agentUUID'] for event in self.pending)
         self.ready = False
-        self.ready_by = time.monotonic() + 15
+        self.last_sync_at = time.monotonic()
+        self.ready_by = self.last_sync_at + 15
+        self.sync_failures = 0
+        self.sync_paused = False
         self.stopped = threading.Event()
         self.wakeup = threading.Event()
         self.buffer = b''
@@ -207,6 +218,7 @@ class Bridge:
         LAST_SYNC_AT = time.time()
         with SOCKET_LOCK:
             save_state(self.known, self.pending)
+        self.last_sync_at = time.monotonic()
 
     def synchronize(self):
         try:
@@ -216,8 +228,25 @@ class Bridge:
                     continue
                 try:
                     self.sync_once()
-                except (OSError, ValueError, KeyError):
-                    self.pause_all()
+                except ESLConnectionError:
+                    # Stop this bridge so the event loop reconnects the local socket.
+                    return
+                except (OSError, ValueError, KeyError) as error:
+                    self.sync_failures += 1
+                    if self.sync_failures == 1:
+                        detail = type(error).__name__
+                        if isinstance(error, urllib.error.HTTPError):
+                            detail += f' {error.code}'
+                        print(f'Control plane sync failing ({detail}); keeping last agent state', flush=True)
+                    if not self.sync_paused and time.monotonic() - self.last_sync_at > SYNC_GRACE_SECONDS:
+                        self.pause_all()
+                        self.sync_paused = True
+                        print(f'Control plane sync failed for {SYNC_GRACE_SECONDS} s; agents paused', flush=True)
+                else:
+                    if self.sync_failures:
+                        print(f'Control plane sync recovered after {self.sync_failures} failed attempts', flush=True)
+                    self.sync_failures = 0
+                    self.sync_paused = False
                 self.wakeup.wait(5)
                 self.wakeup.clear()
         finally:
@@ -265,8 +294,8 @@ class Bridge:
 
     def pause_all(self):
         with SOCKET_LOCK:
-            for row in self.known.values():
-                command(self.sock, f'api callcenter_config agent set status {row["agentName"]} On Break')
+            for name in dict.fromkeys(row['agentName'] for row in self.known.values()):
+                command(self.sock, f'api callcenter_config agent set status {name} On Break')
 
     def pause_agent(self, agent):
         command(self.sock, 'api callcenter_config agent set status agent-' + agent + ' On Break')

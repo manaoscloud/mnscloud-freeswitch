@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Validate event identity, routing fail-closed states and durable replay without a PBX."""
 import importlib.util
+import contextlib
+import io
 from pathlib import Path
+import sys
 import tempfile
+from unittest.mock import patch
+
+sys.dont_write_bytecode = True
 
 root = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('bridge', root / 'scripts/phone-agent-runtime.py')
@@ -94,3 +100,89 @@ assert b'agent set status extension-00000000000040008000000000000003 Logged Out'
 # Other names are never touched.
 assert not b.desired(Socket(), [{**member, 'agentName': 'other-1'}], {})
 print('Phone agent queue members: OK')
+
+# Codec and caller-ID variables do not introduce whitespace into the ESL contact.
+contact = '{presence_id=1001@d.example,sip_cid_type=none,absolute_codec_string=^^:PCMU:PCMA}${sofia_contact(*/1001@d.example)}'
+sock = Socket()
+assert b.desired(sock, [{**member, 'contact': contact}], {})
+assert (' ' + contact + '\n\n').encode() in sock.data
+for whitespace in (' ', '\t', '\n', '\r'):
+    sock = Socket()
+    assert not b.desired(sock, [{**member, 'contact': contact + whitespace}], {})
+    assert not sock.data
+print('Phone agent codec contact: OK')
+
+
+def sync_scenario(steps, *, initial=False, sock=None):
+    """Run actual synchronization with a fake API, clock and nonblocking wakeup."""
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        stack.enter_context(patch.object(b, 'STATE', Path(tmp) / 'state.json'))
+        clock = stack.enter_context(patch.object(b.time, 'monotonic', return_value=100))
+        stack.enter_context(patch.object(b.time, 'time', return_value=1000))
+        sock = sock if sock is not None else Socket()
+        rows = [{**row, 'state': 'AVAILABLE'}, member,
+                {**member, 'queueName': 'mnscloud-other'}]
+        if initial:
+            b.save_state({r['queueName'] + '|' + r['agentName']: r for r in rows}, [])
+        bridge = b.Bridge(sock)
+        bridge.ready = True
+        stack.enter_context(patch.object(bridge, 'observe'))
+        index = 0
+        frames = []
+        def fake_api(body=None):
+            offset, error = steps[index]
+            clock.return_value = 100 + offset
+            if error:
+                raise error
+            return rows
+        def advance(_):
+            nonlocal index
+            frames.append(sock.data)
+            sock.data = b''
+            index += 1
+            if index == len(steps):
+                bridge.stopped.set()
+        stack.enter_context(patch.object(b, 'api', side_effect=fake_api))
+        stack.enter_context(patch.object(bridge.wakeup, 'wait', side_effect=advance))
+        output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        bridge.synchronize()
+        return frames, output.getvalue().splitlines(), bridge
+
+
+bad_gateway = b.urllib.error.HTTPError('https://example.invalid/?token=SECRET', 502,
+                                      'SECRET response', {'Secret': 'SECRET'}, None)
+failing = 'Control plane sync failing (HTTPError 502); keeping last agent state'
+paused = 'Control plane sync failed for 60 s; agents paused'
+frames, lines, _ = sync_scenario([(0, None), (5, bad_gateway), (10, None), (15, None)])
+assert all(b'On Break' not in frame for frame in frames)
+assert lines == [failing, 'Control plane sync recovered after 1 failed attempts']
+
+# The deadline is measured from the last success, and each agent is paused once,
+# including agents belonging to multiple queues. Recovery resets the grace window.
+frames, lines, _ = sync_scenario([(20, None), (25, bad_gateway), (80, bad_gateway),
+                                 (81, bad_gateway), (90, bad_gateway), (95, None),
+                                 (100, TimeoutError('SECRET')), (156, bad_gateway), (160, None)])
+assert all(b'On Break' not in frames[i] for i in (0, 1, 2, 4, 5, 6, 8))
+for i in (3, 7):
+    assert frames[i].count(b'On Break') == 2
+    for name in (row['agentName'], member['agentName']):
+        assert frames[i].count(f'agent set status {name} On Break'.encode()) == 1
+assert b' Available' in frames[5] and b' Available' in frames[8]
+assert lines == [failing, paused, 'Control plane sync recovered after 4 failed attempts',
+                 'Control plane sync failing (TimeoutError); keeping last agent state',
+                 paused, 'Control plane sync recovered after 2 failed attempts']
+
+# Before the first success, persisted memberships use this bridge's start time.
+frames, lines, _ = sync_scenario([(5, bad_gateway), (60, bad_gateway), (61, bad_gateway),
+                                 (70, bad_gateway), (75, None)], initial=True)
+assert all(b'On Break' not in frames[i] for i in (0, 1, 3, 4))
+assert frames[2].count(b'On Break') == 2 and b' Available' in frames[4]
+assert lines == [failing, paused, 'Control plane sync recovered after 4 failed attempts']
+
+class BrokenSocket(Socket):
+    def sendall(self, value):
+        raise BrokenPipeError('SECRET')
+
+frames, lines, bridge = sync_scenario([(0, None)], sock=BrokenSocket())
+assert bridge.stopped.is_set() and not frames and not lines
+print('Control plane sync grace, transitions, recovery and ESL failure: OK')
