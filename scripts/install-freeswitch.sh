@@ -842,7 +842,7 @@ write_json_cdr_config() {
     <param name=\"auth-scheme\" value=\"basic\"/>
     <param name=\"cred\" value=\"mnscloud:${runtime_credential_xml}\"/>
     <param name=\"encode\" value=\"false\"/>
-    <param name=\"retries\" value=\"2\"/>
+    <param name=\"retries\" value=\"36\"/>
     <param name=\"delay\" value=\"5000\"/>
     <param name=\"disable-100-continue\" value=\"true\"/>
     <param name=\"enable-ssl-verifyhost\" value=\"false\"/>
