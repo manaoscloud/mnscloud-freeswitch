@@ -9,6 +9,8 @@ trap 'rm -rf "$WORK"' EXIT
 eval "$(sed -n '/^xml_escape_attr() {/,/^}/p' "${REPO}/scripts/install-freeswitch.sh")"
 eval "$(sed -n '/^write_json_cdr_config() {/,/^}/p' "${REPO}/scripts/install-freeswitch.sh")"
 
+eval "$(sed -n '/^write_runtime_api_config() {/,/^}/p' "${REPO}/scripts/install-freeswitch.sh")"
+
 run() { :; }
 backup_once() { :; }
 write_file() {

@@ -763,6 +763,29 @@ xml_escape_attr() {
   printf '%s' "${value}"
 }
 
+# Use the same trust store as mod_http_cache; tests may override the bundle.
+preflight_runtime_tls() {
+  RUNTIME_TLS_CA_BUNDLE="${FREESWITCH_RUNTIME_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}"
+  RUNTIME_TLS_VERIFY=false
+  if [[ "${API_BASE}" == https://* ]] &&
+    curl --fail --silent --show-error --max-time 10 --cacert "${RUNTIME_TLS_CA_BUNDLE}" \
+      "${API_BASE%/}/api/v1/health" >/dev/null 2>&1; then
+    RUNTIME_TLS_VERIFY=true
+  else
+    warn "Runtime API TLS preflight failed or HTTPS is unavailable; retaining legacy certificate verification settings."
+  fi
+}
+
+# Both modules read configuration at module load. Do not reload them: changes
+# apply on the next FreeSWITCH start, and identical files must not be rewritten.
+write_runtime_api_config() {
+  local path="$1" content="$2"
+  if [[ -f "$path" ]] && cmp -s "$path" <(printf '%s\n' "$content"); then
+    return 0
+  fi
+  write_file "$path" "$content"
+}
+
 write_xml_curl() {
   local path="/etc/freeswitch/autoload_configs/xml_curl.conf.xml"
   local dir
@@ -774,7 +797,14 @@ write_xml_curl() {
   local runtime_credential_xml
   runtime_credential_xml="$(xml_escape_attr "${API_TOKEN}")"
 
-  write_file "$path" "\
+  local tls_params='<param name="enable-cacert-check" value="false"/>'
+  if [[ "${RUNTIME_TLS_VERIFY:-false}" == true ]]; then
+    tls_params="<param name=\"enable-cacert-check\" value=\"true\"/>
+      <param name=\"ssl-cacert-file\" value=\"$(xml_escape_attr "${RUNTIME_TLS_CA_BUNDLE}")\"/>
+      <param name=\"enable-ssl-verifyhost\" value=\"true\"/>"
+  fi
+
+  write_runtime_api_config "$path" "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <configuration name=\"xml_curl.conf\" description=\"XML Curl PABX\">
   <bindings>
@@ -782,7 +812,7 @@ write_xml_curl() {
       <!-- API endpoint: /api/v1/pabx/freeswitch -->
       <param name=\"gateway-url\" value=\"${API_BASE}/api/v1/pabx/freeswitch?node_uuid=${NODE_UUID}\" bindings=\"directory\"/>
       <param name=\"method\" value=\"POST\"/>
-      <param name=\"enable-cacert-check\" value=\"false\"/>
+      ${tls_params}
       <param name=\"timeout\" value=\"10\"/>
       <param name=\"retry\" value=\"1\"/>
       <param name=\"log-dir\" value=\"/var/log/freeswitch/xml_curl\"/>
@@ -793,7 +823,7 @@ write_xml_curl() {
       <!-- API endpoint: /api/v1/pabx/freeswitch -->
       <param name=\"gateway-url\" value=\"${API_BASE}/api/v1/pabx/freeswitch?node_uuid=${NODE_UUID}\" bindings=\"dialplan\"/>
       <param name=\"method\" value=\"POST\"/>
-      <param name=\"enable-cacert-check\" value=\"false\"/>
+      ${tls_params}
       <param name=\"timeout\" value=\"10\"/>
       <param name=\"retry\" value=\"1\"/>
       <param name=\"log-dir\" value=\"/var/log/freeswitch/xml_curl\"/>
@@ -804,7 +834,7 @@ write_xml_curl() {
       <!-- API endpoint: /api/v1/pabx/freeswitch -->
       <param name=\"gateway-url\" value=\"${API_BASE}/api/v1/pabx/freeswitch?node_uuid=${NODE_UUID}\" bindings=\"configuration\"/>
       <param name=\"method\" value=\"POST\"/>
-      <param name=\"enable-cacert-check\" value=\"false\"/>
+      ${tls_params}
       <param name=\"timeout\" value=\"10\"/>
       <param name=\"retry\" value=\"1\"/>
       <param name=\"log-dir\" value=\"/var/log/freeswitch/xml_curl\"/>
@@ -828,7 +858,13 @@ write_json_cdr_config() {
   local runtime_credential_xml
   runtime_credential_xml="$(xml_escape_attr "${API_TOKEN}")"
 
-  write_file "$path" "\
+  local verify="${RUNTIME_TLS_VERIFY:-false}" ca_param=""
+  if [[ "$verify" == true ]]; then
+    ca_param="
+    <param name=\"ssl-cacert-file\" value=\"$(xml_escape_attr "${RUNTIME_TLS_CA_BUNDLE}")\"/>"
+  fi
+
+  write_runtime_api_config "$path" "\
 <?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <configuration name=\"json_cdr.conf\" description=\"JSON CDR\">
   <settings>
@@ -845,8 +881,8 @@ write_json_cdr_config() {
     <param name=\"retries\" value=\"36\"/>
     <param name=\"delay\" value=\"5000\"/>
     <param name=\"disable-100-continue\" value=\"true\"/>
-    <param name=\"enable-ssl-verifyhost\" value=\"false\"/>
-    <param name=\"enable-cacert-check\" value=\"false\"/>
+    <param name=\"enable-ssl-verifyhost\" value=\"${verify}\"/>
+    <param name=\"enable-cacert-check\" value=\"${verify}\"/>${ca_param}
   </settings>
 </configuration>
 "
@@ -1518,6 +1554,7 @@ main() {
   fi
   write_modules_config
 
+  preflight_runtime_tls
   write_xml_curl
   write_json_cdr_config
   write_local_stream_config

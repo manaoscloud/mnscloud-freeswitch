@@ -111,6 +111,18 @@ When the Event Socket or ACL configuration changes on a host where FreeSWITCH is
 installer restarts `freeswitch` so the new settings take effect; `systemctl enable --now` alone
 does not restart a running service.
 
+### Runtime API TLS operations notes
+
+The installer checks HTTPS `/api/v1/health` with a 10-second timeout and
+`/etc/ssl/certs/ca-certificates.crt` (override with `FREESWITCH_RUNTIME_CA_BUNDLE`).
+A successful preflight enables certificate and hostname verification for all three XML Curl
+bindings and JSON CDR posts using that bundle. A failed preflight or an HTTP API base emits
+one warning and retains the legacy verification-disabled settings.
+
+The installer does not reload `mod_xml_curl` or `mod_json_cdr`: both read their configuration
+at module load, so changed settings apply on the next FreeSWITCH start. Identical runtime API
+configuration files are left untouched.
+
 ## Update
 
 The normal operator path resolves the latest approved release at execution
