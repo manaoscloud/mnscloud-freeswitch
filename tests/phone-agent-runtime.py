@@ -186,3 +186,35 @@ class BrokenSocket(Socket):
 frames, lines, bridge = sync_scenario([(0, None)], sock=BrokenSocket())
 assert bridge.stopped.is_set() and not frames and not lines
 print('Control plane sync grace, transitions, recovery and ESL failure: OK')
+
+# Managed tiers in neither list are removed; callcenter.conf members, tracked members, other
+# queues and other names stay.
+tiers = ('queue|agent|state|level|position\n'
+         'mnscloud-q|extension-stale|Ready|1|1\n'
+         'mnscloud-q|agent-legacy|Ready|1|1\n'
+         'mnscloud-q|extension-live|Ready|1|1\n'
+         'other-q|extension-stale|Ready|1|1\n'
+         'mnscloud-q|someone|Ready|1|1\n'
+         'mnscloud-q|extension-bad name|Ready|1|1\n+OK\n')
+assert b.orphan_tiers(tiers, {'mnscloud-q|agent-legacy', 'mnscloud-q|extension-live'}) == [('mnscloud-q', 'extension-stale')]
+assert b.runtime_state([member]) == ([member], None)
+assert b.runtime_state({'items': [member]}) == ([member], None)
+assert b.runtime_state({'items': [], 'configured': [{'queueName': 'mnscloud-q', 'agentName': 'agent-legacy'}]}) == ([], {'mnscloud-q|agent-legacy'})
+with tempfile.TemporaryDirectory() as tmp, patch.object(b, 'STATE', Path(tmp) / 'state.json'), \
+        patch.object(b, 'esl_api', return_value=tiers) as listing, \
+        contextlib.redirect_stdout(io.StringIO()) as output:
+    sock = Socket()
+    bridge = b.Bridge(sock, {'password': 'x'})
+    bridge.observe = lambda rows: None
+    live = {**member, 'agentName': 'extension-live', 'queueName': 'mnscloud-q'}
+    with patch.object(b, 'api', return_value={'items': [live], 'configured': [{'queueName': 'mnscloud-q', 'agentName': 'agent-legacy'}]}):
+        bridge.sync_once()
+    listing.assert_called_once_with({'password': 'x'}, 'callcenter_config tier list')
+    assert sock.data.count(b'tier del') == 1 and b'tier del mnscloud-q extension-stale\n' in sock.data
+    assert output.getvalue() == 'Removed queue member extension-stale from mnscloud-q: not in the control plane\n'
+    # An API without the configured list never prunes (agents loaded only from callcenter.conf).
+    sock.data = b''
+    with patch.object(b, 'api', return_value={'items': [live]}):
+        bridge.sync_once()
+    assert b'tier del' not in sock.data and listing.call_count == 1
+print('Phone agent orphan tiers: OK')

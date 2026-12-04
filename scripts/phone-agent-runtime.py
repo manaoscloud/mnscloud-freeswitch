@@ -67,7 +67,7 @@ def api(body=None):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
     with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, data=data, headers=headers), timeout=10) as response:
-        return json.load(response)['data']['items']
+        return json.load(response)['data']
 
 
 def fields(raw):
@@ -135,7 +135,33 @@ def queue_counters(text, queues, now):
     return result
 
 
+def orphan_tiers(text, keep):
+    """Managed tiers of `callcenter_config tier list` that neither list keeps."""
+    result = []
+    for row in csv.DictReader(io.StringIO(text), delimiter='|'):
+        queue, name = row.get('queue') or '', row.get('agent') or ''
+        if (queue.startswith('mnscloud-') and name.startswith(AGENT_PREFIXES)
+                and SAFE.fullmatch(queue) and SAFE.fullmatch(name) and queue + '|' + name not in keep):
+            result.append((queue, name))
+    return result
+
+
+def runtime_state(data):
+    """Desired rows and the callcenter.conf members (None from an API without that list)."""
+    if isinstance(data, list):
+        return data, None
+    configured = data.get('configured')
+    if not isinstance(configured, list):
+        return data['items'], None
+    return data['items'], {str(item['queueName']) + '|' + str(item['agentName']) for item in configured}
+
+
 def observe_queues(params, queues):
+    body = esl_api(params, 'callcenter_config queue list members')
+    return queue_counters(body, queues, int(time.time()))
+
+
+def esl_api(params, text):
     # A separate local ESL connection keeps command replies away from the event stream.
     host = params.get('listen-ip', '127.0.0.1')
     if host in ('::', '0.0.0.0'):
@@ -159,11 +185,11 @@ def observe_queues(params, queues):
         meta, _ = frame()
         if not meta.get('Reply-Text', '').startswith('+OK accepted'):
             raise ConnectionError('ESL authentication refused')
-        command(sock, 'api callcenter_config queue list members')
+        command(sock, 'api ' + text)
         _, body = frame()
         if body.startswith('-ERR'):
-            raise ValueError('Queue observation unavailable')
-        return queue_counters(body, queues, int(time.time()))
+            raise ValueError('Contact-center query unavailable')
+        return body
 
 
 class Bridge:
@@ -210,10 +236,11 @@ class Bridge:
         self.replay()
         if not self.active():
             return
-        rows = api()
+        rows, configured = runtime_state(api())
         with SOCKET_LOCK:
             BLOCKED.intersection_update(event['agentUUID'] for event in self.pending)
             self.known = desired(self.sock, rows, self.known)
+        self.prune(configured)
         self.observe(rows)
         LAST_SYNC_AT = time.time()
         with SOCKET_LOCK:
@@ -299,6 +326,21 @@ class Bridge:
 
     def pause_agent(self, agent):
         command(self.sock, 'api callcenter_config agent set status agent-' + agent + ' On Break')
+
+    def prune(self, configured):
+        # mod_callcenter keeps tiers in its own database across reloads and restarts. A member
+        # removed while this bridge did not track it (before live reconciliation, or loaded only
+        # from callcenter.conf) would keep ringing, so remove every managed tier in neither list.
+        if configured is None or self.params is None:
+            return
+        try:
+            text = esl_api(self.params, 'callcenter_config tier list')
+        except (OSError, ValueError, KeyError):
+            return  # Retried on the next synchronization.
+        with SOCKET_LOCK:
+            for queue, name in orphan_tiers(text, configured | set(self.known)):
+                command(self.sock, f'api callcenter_config tier del {queue} {name}')
+                print(f'Removed queue member {name} from {queue}: not in the control plane', flush=True)
 
     def observe(self, rows):
         queues = {row['queueName'] for row in rows if SAFE.fullmatch(row['queueName'])}
