@@ -312,10 +312,19 @@ detect_freeswitch_os() {
   exit 2
 }
 
+# Runtime kit releases write the release commit (VERSION + releases/manifest.json) on the tag,
+# not on main, so origin/main still says the channel is v0.1.64 and every host stayed on that
+# kit. Read the manifest of the newest release tag instead; fall back to origin/main.
 resolve_runtime_kit_ref() {
-  local kit_dir="$1" channel="$2" manifest ref
-  manifest="$(git -C "$kit_dir" show "origin/main:releases/manifest.json" 2>/dev/null)" ||
-    { err "cannot read runtime kit release manifest from origin/main"; return 1; }
+  local kit_dir="$1" channel="$2" manifest ref latest_tag
+  latest_tag="$(git -C "$kit_dir" tag -l 'v*' --sort=-v:refname 2>/dev/null |
+    grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | head -n1)" || true
+  if [[ -n "$latest_tag" ]] && manifest="$(git -C "$kit_dir" show "${latest_tag}:releases/manifest.json" 2>/dev/null)"; then
+    :
+  else
+    manifest="$(git -C "$kit_dir" show "origin/main:releases/manifest.json" 2>/dev/null)" ||
+      { err "cannot read runtime kit release manifest"; return 1; }
+  fi
   ref="$(printf '%s\n' "$manifest" | awk -v channel="$channel" '
     $0 ~ "\"" channel "\"" { in_channel = 1; next }
     in_channel && /"ref"[[:space:]]*:/ {
