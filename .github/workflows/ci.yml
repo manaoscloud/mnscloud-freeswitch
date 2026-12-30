@@ -20,6 +20,8 @@ jobs:
         run: bash tests/install-log-capture.sh
       - name: apt/dpkg lock wait contract
         run: bash tests/apt-lock-wait.sh
+      - name: SignalWire token refresh
+        run: bash tests/signalwire-token-refresh.sh
       - name: Sofia gateway reconciliation and recovery contract
         run: bash tests/sync-runtime-gateways.sh
       - name: Hold music streams contract

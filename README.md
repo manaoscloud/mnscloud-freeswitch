@@ -74,6 +74,12 @@ with the node UUID and visible-once runtime token. You can still provide it inte
 prompted, through the local `/etc/mnscloud/pabx/signalwire-repo.token` file, or through
 `SIGNALWIRE_REPO_TOKEN`/`--signalwire-token`. Do not commit this provider token.
 
+When SignalWire rejects the saved token (expired or revoked), the installer asks the API for the
+token in Master Parameters and saves it if it is a different one. Without a valid token on a host
+that already has FreeSWITCH, the runtime kit disables the SignalWire apt source and keeps the
+installed packages, so `apt-get update`, the Agent self-update and security patches keep working;
+FreeSWITCH package updates resume on the next runtime update after a valid token is configured.
+
 Before installing FreeSWITCH PABX, enroll `mnscloud-agent` on the host. The installer validates the
 shared Agent prerequisite contract with
 `/opt/mnscloud/mnscloud-agent/scripts/validate-agent.sh --require-active --require-enrolled`.
