@@ -20,6 +20,7 @@ NODE_UUID_FILE="/etc/mnscloud/pabx/node.uuid"
 API_TOKEN_FILE="/etc/mnscloud/pabx/runtime.token"
 API_BASE_FILE="/etc/mnscloud/pabx/api.base"
 SIGNALWIRE_REPO_TOKEN_FILE="/etc/mnscloud/pabx/signalwire-repo.token"
+SIGNALWIRE_REPO_URL="${SIGNALWIRE_REPO_URL:-https://freeswitch.signalwire.com/repo/deb/debian-release}"
 DEFAULT_API_BASE="https://api.publichost.cloud"
 NODE_UUID=""
 API_BASE=""
@@ -215,6 +216,37 @@ prompt_secret_value() {
   printf "%s" "$value"
 }
 
+# HTTP status the SignalWire repository answers for TOKEN (000 when unreachable). The token goes
+# to curl through a config on stdin, never on the command line.
+signalwire_repo_token_status() {
+  local status suite="${FREESWITCH_REPO_SUITE:-bookworm}"
+  command -v curl >/dev/null 2>&1 || { printf '000\n'; return 0; }
+  status="$(printf 'user = "signalwire:%s"\n' "${TOKEN}" |
+    curl --proto '=https' --tlsv1.2 -sS -o /dev/null -w '%{http_code}' --max-time 20 -K - \
+      "${SIGNALWIRE_REPO_URL}/dists/${suite}/InRelease" 2>/dev/null)" || true
+  [[ "$status" =~ ^[0-9]{3}$ ]] || status="000"
+  printf '%s\n' "$status"
+}
+
+# A token saved on the host is reused on every update. When SignalWire rejects it (expired or
+# revoked), take the one in master Parameters instead, so fixing the Parameter repairs the host
+# on its next runtime update. Without a better token the runtime kit disables the source and
+# keeps the installed FreeSWITCH, so apt keeps working.
+refresh_rejected_signalwire_repo_token() {
+  local status saved="${TOKEN}"
+  $DRY_RUN && return 0
+  status="$(signalwire_repo_token_status)"
+  [[ "$status" == "401" || "$status" == "403" ]] || return 0
+  warn "SignalWire rejected the saved repository token (HTTP ${status}); asking the API for the token in master Parameters."
+  if fetch_signalwire_repo_token_from_api && [[ "${TOKEN}" != "${saved}" ]]; then
+    write_file "${SIGNALWIRE_REPO_TOKEN_FILE}" "${TOKEN}"
+    ok "SignalWire repository token refreshed from the API and saved to ${SIGNALWIRE_REPO_TOKEN_FILE}"
+    return 0
+  fi
+  TOKEN="${saved}"
+  warn "No newer SignalWire repository token is available; FreeSWITCH package updates stay paused until a valid token is configured in master Parameters."
+}
+
 ensure_signalwire_repo_token_file() {
   local dir
   dir="$(dirname "${SIGNALWIRE_REPO_TOKEN_FILE}")"
@@ -230,6 +262,7 @@ ensure_signalwire_repo_token_file() {
   elif [[ -f "${SIGNALWIRE_REPO_TOKEN_FILE}" ]]; then
     TOKEN="$(tr -d '[:space:]' < "${SIGNALWIRE_REPO_TOKEN_FILE}")"
     ok "SignalWire repository token loaded from ${SIGNALWIRE_REPO_TOKEN_FILE}"
+    refresh_rejected_signalwire_repo_token
   elif fetch_signalwire_repo_token_from_api; then
     write_file "${SIGNALWIRE_REPO_TOKEN_FILE}" "${TOKEN}"
     ok "SignalWire repository token fetched from API and saved to ${SIGNALWIRE_REPO_TOKEN_FILE}"
